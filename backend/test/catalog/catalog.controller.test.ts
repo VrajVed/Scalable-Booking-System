@@ -4,6 +4,9 @@ import Fastify, { type FastifyInstance } from "fastify";
 import { catalogRoutes } from "../../src/modules/catalog/interface/catalog.routes.js";
 import { errorHandler } from "../../src/shared/middleware/errorHandler.js";
 import { closeDb } from "../../src/infrastructure/database/db.js";
+import { redisConnection } from "../../src/config/redis.js";
+import { handleCdcMessage } from "../../src/infrastructure/kafka/cdc-consumer.js";
+import { seatAvailabilityCacheKey } from "../../src/infrastructure/cache/seat-availability.cache.js";
 import { createTestVenue, createTestEvent, createTestSeat, cleanupTestData } from "../helpers/db.js";
 
 let app: FastifyInstance;
@@ -23,6 +26,10 @@ before(async () => {
 after(async () => {
   await app.close();
   await cleanupTestData(venueId);
+  await redisConnection.del(seatAvailabilityCacheKey(eventId));
+  // The seat cache pulls in the shared ioredis client, which otherwise keeps
+  // the event loop alive and hangs tsx --test after the run.
+  await redisConnection.quit();
   await closeDb();
 });
 
@@ -82,5 +89,50 @@ describe("GET /events/:eventId/seats", () => {
   it("400s for an invalid status value", async () => {
     const res = await app.inject({ method: "GET", url: `/events/${eventId}/seats?status=not-a-real-status` });
     assert.equal(res.statusCode, 400);
+  });
+});
+
+describe("GET /events/:eventId/seats — Redis cache + CDC invalidation", () => {
+  // A Debezium UPDATE envelope for one of this event's seats, as the CDC
+  // consumer would receive it off Kafka.
+  function cdcSeatUpdate(seatId: number, status: string) {
+    return JSON.stringify({
+      op: "u",
+      ts_ms: Date.now(),
+      before: { id: seatId, event_id: eventId, status: "available" },
+      after: { id: seatId, event_id: eventId, status },
+    });
+  }
+
+  it("serves a limited query from cache until a CDC change for the event invalidates it", async () => {
+    await redisConnection.del(seatAvailabilityCacheKey(eventId));
+    const url = `/events/${eventId}/seats?limit=1000`;
+
+    const first = await app.inject({ method: "GET", url });
+    assert.equal(first.statusCode, 200);
+    const before = first.json().seats.length;
+    assert.equal(
+      await redisConnection.hexists(seatAvailabilityCacheKey(eventId), "all:1000"),
+      1,
+      "a limited query must populate the per-event cache hash",
+    );
+
+    // A seat written behind the cache's back (no CDC consumer running in
+    // tests) stays invisible -- proves the second read is really the cache.
+    const seatId = await createTestSeat(eventId);
+    const cachedRes = await app.inject({ method: "GET", url });
+    assert.equal(cachedRes.json().seats.length, before, "second read should be served from cache");
+
+    // The CDC path's DEL makes the next read go back to Postgres.
+    await handleCdcMessage(cdcSeatUpdate(seatId, "available"));
+    const fresh = await app.inject({ method: "GET", url });
+    assert.equal(fresh.json().seats.length, before + 1, "post-invalidation read must include the new seat");
+  });
+
+  it("never caches an unbounded (no limit) query", async () => {
+    await redisConnection.del(seatAvailabilityCacheKey(eventId));
+    const res = await app.inject({ method: "GET", url: `/events/${eventId}/seats` });
+    assert.equal(res.statusCode, 200);
+    assert.equal(await redisConnection.exists(seatAvailabilityCacheKey(eventId)), 0);
   });
 });

@@ -4,9 +4,11 @@ import { redisConnection } from "../../config/redis.js";
 import { mapDebeziumMessage } from "./debezium-mapper.js";
 import { cdcConsumerConnected } from "../../shared/metrics/registry.js";
 import { broadcastSeatUpdate } from "../realtime/seat-broadcaster.js";
+import { seatAvailabilityCacheKey } from "../cache/seat-availability.cache.js";
 
 // Consumes Debezium's CDC envelope for the seats table and invalidates the
-// per-event seat-availability cache key. This is the whole point of wiring
+// per-event seat-availability cache key (read by GET /events/:id/seats, see
+// seat-availability.cache.ts). This is the whole point of wiring
 // Postgres WAL -> Debezium -> Kafka in: a write to `seats` propagates here
 // with zero polling, instead of the cache entry sitting stale on a TTL.
 const consumer = kafka.consumer({
@@ -28,10 +30,6 @@ export function isCdcConsumerConnected(): boolean {
 export async function stopCdcConsumer(): Promise<void> {
   if (!connected) return;
   await consumer.disconnect();
-}
-
-function seatAvailabilityCacheKey(eventId: number | string): string {
-  return `seats:availability:event:${eventId}`;
 }
 
 // Extracted from the eachMessage callback so it can be exercised directly in
@@ -102,7 +100,14 @@ export async function startCdcConsumer(): Promise<void> {
   });
 
   await consumer.connect();
-  await consumer.subscribe({ topic: env.KAFKA_CDC_TOPIC, fromBeginning: true });
+  // Start from the live end, not the beginning, when the group has no
+  // committed offset. In k8s every pod gets its own group id (so each pod
+  // receives every change for its own WebSocket clients), which means every
+  // new or restarted pod is a brand-new group -- fromBeginning would replay
+  // the topic's whole history into Redis DELs and re-broadcast long-stale
+  // seat states to connected clients. Changes from before this pod started
+  // are already reflected in Postgres, which is what clients load from.
+  await consumer.subscribe({ topic: env.KAFKA_CDC_TOPIC, fromBeginning: false });
 
   await consumer.run({
     eachMessage: async ({ message }) => {
