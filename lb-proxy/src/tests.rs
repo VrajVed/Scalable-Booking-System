@@ -719,3 +719,110 @@ async fn run_until_stops_accepting_new_connections_after_shutdown() {
         "proxy must stop accepting connections once graceful shutdown has completed"
     );
 }
+/// Reads from `stream` until the end of an HTTP head (`\r\n\r\n`) and returns
+/// the head as a lowercase string. Anything after the head stays unread only
+/// if the peer hasn't sent it yet — fine for these lockstep exchanges.
+async fn read_http_head(stream: &mut TcpStream) -> String {
+    use tokio::io::AsyncReadExt;
+    let mut buf = Vec::new();
+    let mut byte = [0u8; 1];
+    while !buf.ends_with(b"\r\n\r\n") {
+        let n = stream.read(&mut byte).await.unwrap();
+        assert!(n > 0, "connection closed mid-head: {:?}", String::from_utf8_lossy(&buf));
+        buf.push(byte[0]);
+    }
+    String::from_utf8(buf).unwrap().to_lowercase()
+}
+
+/// A raw-TCP fake backend that accepts an upgrade (101) and then echoes every
+/// byte back — a stand-in for the backend's WebSocket route. Reports the
+/// request head it saw on `head_tx`.
+async fn spawn_upgrade_echo_backend(
+    head_tx: tokio::sync::mpsc::UnboundedSender<String>,
+) -> std::net::SocketAddr {
+    use tokio::io::AsyncWriteExt;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let head_tx = head_tx.clone();
+            tokio::spawn(async move {
+                let head = read_http_head(&mut stream).await;
+                let _ = head_tx.send(head);
+                stream
+                    .write_all(b"HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\nupgrade: websocket\r\n\r\n")
+                    .await
+                    .unwrap();
+                let (mut r, mut w) = stream.split();
+                let _ = tokio::io::copy(&mut r, &mut w).await;
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn tunnels_websocket_upgrades_to_the_backend_and_releases_in_flight() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (head_tx, mut head_rx) = tokio::sync::mpsc::unbounded_channel();
+    let b_addr = spawn_upgrade_echo_backend(head_tx).await;
+    let cfg = Config::with_backends(vec![format!("http://{b_addr}")]);
+    let (proxy, _state) = spawn_proxy(cfg).await;
+
+    let mut client = TcpStream::connect(proxy).await.unwrap();
+    client
+        .write_all(
+            b"GET /events/7/live HTTP/1.1\r\nhost: proxy\r\nconnection: keep-alive, Upgrade\r\n\
+              upgrade: websocket\r\nsec-websocket-version: 13\r\n\
+              sec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+        )
+        .await
+        .unwrap();
+
+    let resp_head = read_http_head(&mut client).await;
+    assert!(resp_head.starts_with("http/1.1 101"), "expected 101 from proxy, got: {resp_head}");
+
+    // The backend must have seen a real upgrade request, not a stripped GET.
+    let backend_head = head_rx.recv().await.unwrap();
+    assert!(backend_head.contains("upgrade: websocket"), "upgrade not forwarded: {backend_head}");
+    assert!(backend_head.contains("connection: upgrade"), "connection not forwarded: {backend_head}");
+    assert!(backend_head.contains("sec-websocket-key: dghlihnhbxbszsbub25jzq=="), "{backend_head}");
+
+    // Bytes flow both ways through the tunnel.
+    for msg in [&b"hello"[..], &b"seat 42 booked"[..]] {
+        client.write_all(msg).await.unwrap();
+        let mut echoed = vec![0u8; msg.len()];
+        tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut echoed))
+            .await
+            .expect("tunnel did not echo in time")
+            .unwrap();
+        assert_eq!(echoed, msg);
+    }
+
+    // While the tunnel is still open, it must not be holding an in-flight
+    // slot — otherwise every open socket would count against the backend.
+    let (_status, body) = one_request(proxy, Method::GET, "/health", b"", &[]).await;
+    let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(parsed["backends"][0]["in_flight"].as_u64().unwrap(), 0, "{body}");
+}
+
+#[tokio::test]
+async fn non_upgrade_requests_still_have_upgrade_headers_stripped() {
+    // A bare `Upgrade` header without `Connection: upgrade` is not an upgrade
+    // request, so it must still be treated as hop-by-hop and stripped.
+    let (b_addr, _count) = spawn_backend(header_report_handler()).await;
+    let cfg = Config::with_backends(vec![format!("http://{b_addr}")]);
+    let (proxy, _state) = spawn_proxy(cfg).await;
+
+    let (status, body) = one_request(proxy, Method::GET, "/ping", b"", &[("upgrade", "websocket")]).await;
+    assert_eq!(status, 200);
+    let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let names: Vec<String> = parsed["header_names"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_lowercase())
+        .collect();
+    assert!(!names.contains(&"upgrade".to_string()), "{names:?}");
+}

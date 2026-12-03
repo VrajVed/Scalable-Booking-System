@@ -32,6 +32,7 @@ use hyper::service::service_fn;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::conn::auto;
 use hyper_util::server::graceful::GracefulShutdown;
 use router_core::{
     DomainId, FastHealthSignals, Router, Scoreboard, ScoreboardConfig, ServerId, ServerPrediction,
@@ -358,7 +359,14 @@ pub async fn run_until(
                             let st = st.clone();
                             async move { handle(&st, req, peer).await }
                         });
-                        let conn = hyper::server::conn::http1::Builder::new().serve_connection(io, svc);
+                        // `auto` in HTTP/1-only mode rather than hyper's own
+                        // http1 builder: it's the only upgrade-capable
+                        // connection type `GracefulShutdown` can watch, and
+                        // upgrades are needed for WebSocket tunnelling.
+                        let conn = auto::Builder::new(TokioExecutor::new())
+                            .http1_only()
+                            .serve_connection_with_upgrades(io, svc)
+                            .into_owned();
                         let conn = graceful.watch(conn);
                         tokio::spawn(async move {
                             if let Err(e) = conn.await {
@@ -386,7 +394,7 @@ pub async fn run_until(
 /// the only client-supplied information that can be believed.
 async fn handle(
     state: &Arc<ProxyState>,
-    req: Request<Incoming>,
+    mut req: Request<Incoming>,
     peer: SocketAddr,
 ) -> Result<Response<BoxBody<Bytes, BoxErr>>, Infallible> {
     // The proxy's own readiness probe — never routed to a backend.
@@ -400,6 +408,11 @@ async fn handle(
     if req.method() == Method::GET && req.uri().path() == "/metrics" {
         return Ok(metrics_response(state));
     }
+
+    // A WebSocket handshake: claim the client side of the upgrade now, before
+    // the request is taken apart. It resolves once our 101 reply is sent.
+    let upgrade_proto = upgrade_protocol(req.headers());
+    let client_upgrade = upgrade_proto.is_some().then(|| hyper::upgrade::on(&mut req));
 
     let (parts, body) = req.into_parts();
     let method = parts.method.clone();
@@ -458,6 +471,12 @@ async fn handle(
     // address of the connection we actually accepted — never from the
     // client's own header values (see `set_forwarded_for`).
     set_forwarded_for(&mut out_headers, peer);
+    // `Connection`/`Upgrade` were stripped above as hop-by-hop; an upgrade is
+    // the one case where they must be re-sent to the backend explicitly.
+    if let Some(proto) = &upgrade_proto {
+        out_headers.insert(http::header::CONNECTION, http::HeaderValue::from_static("upgrade"));
+        out_headers.insert(http::header::UPGRADE, proto.clone());
+    }
 
     let mut out_req = Request::builder().method(&method).uri(target_uri);
     for (name, value) in out_headers.iter() {
@@ -477,8 +496,24 @@ async fn handle(
     // 3. Forward + stream.
     let start = Instant::now();
     match state.client.request(out_req).await {
-        Ok(resp) => {
+        Ok(mut resp) => {
             let latency = start.elapsed();
+
+            if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
+                if let Some(client_upgrade) = client_upgrade {
+                    state.record_backend_health(sid, resp.status(), latency);
+                    // The handshake is the request; the long-lived tunnel
+                    // after it is not, so it doesn't hold an in-flight slot
+                    // (otherwise every open socket would count toward the
+                    // backend's max_in_flight override forever).
+                    health.decrement();
+                    let backend_upgrade = hyper::upgrade::on(&mut resp);
+                    tokio::spawn(tunnel(client_upgrade, backend_upgrade, sid));
+                    let (resp_parts, _) = resp.into_parts();
+                    return Ok(Response::from_parts(resp_parts, box_bytes(Bytes::new())));
+                }
+            }
+
             let (resp_parts, resp_body) = resp.into_parts();
             let status = resp_parts.status;
 
@@ -508,6 +543,39 @@ async fn handle(
                 "upstream request failed",
             ))
         }
+    }
+}
+
+/// Returns the requested protocol (e.g. `websocket`) if this is an HTTP/1.1
+/// upgrade request: an `Upgrade` header plus `upgrade` among the `Connection`
+/// tokens.
+fn upgrade_protocol(headers: &HeaderMap) -> Option<http::HeaderValue> {
+    let proto = headers.get(http::header::UPGRADE)?;
+    let wants_upgrade = headers
+        .get_all(http::header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|token| token.trim().eq_ignore_ascii_case("upgrade"));
+    wants_upgrade.then(|| proto.clone())
+}
+
+/// Splices the client's and the backend's upgraded connections together and
+/// copies bytes both ways until either side closes. Frames are opaque here —
+/// the proxy never parses WebSocket traffic.
+async fn tunnel(client: hyper::upgrade::OnUpgrade, backend: hyper::upgrade::OnUpgrade, sid: ServerId) {
+    let (client, backend) = match tokio::try_join!(client, backend) {
+        Ok(pair) => pair,
+        Err(e) => {
+            eprintln!("[lb-proxy] upgrade failed for server {sid:?}: {e}");
+            return;
+        }
+    };
+    let mut client = TokioIo::new(client);
+    let mut backend = TokioIo::new(backend);
+    if let Err(e) = tokio::io::copy_bidirectional(&mut client, &mut backend).await {
+        // Abrupt closes (tab closed, backend restarted) land here; routine.
+        eprintln!("[lb-proxy] tunnel to server {sid:?} closed with error: {e}");
     }
 }
 

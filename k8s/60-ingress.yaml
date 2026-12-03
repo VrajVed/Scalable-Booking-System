@@ -7,6 +7,13 @@ apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
   name: booking-ingress
+  annotations:
+    # The live seat feed (/events/:id/live) is a WebSocket that is silent
+    # until a seat changes; nginx's default 60s read/send timeout would cut
+    # an idle one. nginx forwards the Upgrade itself — this only stretches
+    # the idle window.
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
 spec:
   ingressClassName: nginx
   rules:

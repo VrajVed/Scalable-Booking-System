@@ -96,6 +96,12 @@ ephemeral ports, and hit it with a real HTTP/1.1 client:
 ## Notes / known limitations
 
 - The outbound client is HTTP/1.1 only (hyper-util legacy client, pooled).
+- WebSocket (HTTP/1.1 `Upgrade`) requests are tunnelled: the handshake is
+  P2C-routed like any request, then the client and backend connections are
+  spliced together byte-for-byte. Only the handshake counts as in-flight, so
+  open sockets don't push a backend toward the `max_in_flight` override. On
+  shutdown, open tunnels are not drained — they close when the process exits
+  and clients reconnect (the frontend retries every 2s).
 - `backlog` is always reported as 0 (`max_backlog` is therefore inert) — the
   proxy holds connections in a pool rather than a listening socket.
 - The 5xx/in-flight fast overrides react per-request (no lag). The scoreboard's
