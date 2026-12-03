@@ -73,7 +73,9 @@ That brings up the infra with Docker Compose, then starts the backend
 (`:3000`), the Rust load balancer (`:8080`) and the frontend (`:5173`) in one
 terminal with labelled logs. The frontend talks to the load balancer, so every
 request and the live WebSocket go through P2C routing (`DIRECT=1 ./dev.sh`
-points it straight at the backend instead). Ctrl+C stops the apps; infra keeps
+points it straight at the backend instead; `BACKENDS=3 ./dev.sh` runs three
+backends behind the LB so you can watch P2C split traffic at
+`localhost:8080/metrics`). Ctrl+C stops the apps; infra keeps
 running until `cd infra && docker compose down`.
 
 Open two browser tabs on the same event's seat picker, reserve a seat in

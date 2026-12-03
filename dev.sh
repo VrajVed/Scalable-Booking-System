@@ -5,6 +5,9 @@
 # The frontend talks to the Rust load balancer (:8080), not the backend
 # directly, so every request and the live-seat WebSocket go through P2C.
 # Set DIRECT=1 to point the frontend straight at the backend instead.
+# Set BACKENDS=3 to run three backends (:3000, :3002, :3003 -- :3001 is
+# Grafana) behind the LB so P2C has something to choose between; watch the
+# split at http://localhost:8080/metrics.
 #
 # Logs from all three apps share this terminal, prefixed [backend]/[lb]/[web].
 # Ctrl+C stops the apps; infra keeps running (stop it with
@@ -17,7 +20,12 @@ cd "$ROOT"
 say() { printf '\033[1;36m[dev]\033[0m %s\n' "$*"; }
 die() { printf '\033[1;31m[dev]\033[0m %s\n' "$*" >&2; exit 1; }
 
-for port in 3000 8080 5173; do
+BACKENDS="${BACKENDS:-1}"
+[[ "$BACKENDS" =~ ^[1-9]$ ]] || { echo "BACKENDS must be 1-9" >&2; exit 1; }
+backend_ports=(3000)
+for ((i = 2; i <= BACKENDS; i++)); do backend_ports+=($((3000 + i))); done
+
+for port in "${backend_ports[@]}" 8080 5173; do
   if ss -ltn "sport = :$port" 2>/dev/null | grep -q LISTEN; then
     die "port $port is already in use -- stop whatever is on it first (fuser -k $port/tcp)"
   fi
@@ -73,15 +81,27 @@ cleanup() {
 }
 trap cleanup INT TERM EXIT
 
-run backend "1;32" bash -c "cd backend && npm run dev"
-
-for _ in $(seq 1 60); do
-  curl -sf localhost:3000/health >/dev/null && break
-  sleep 1
+# Each backend gets its own CDC consumer group (same as the per-pod suffix in
+# k8s/40-backend.yaml) so every instance receives every seat change and can
+# push it to the WebSocket clients connected to it. Env vars set here win
+# over backend/.env.
+pool=()
+for port in "${backend_ports[@]}"; do
+  tag="backend"; (( BACKENDS > 1 )) && tag="be:$port"
+  run "$tag" "1;32" bash -c "cd backend && PORT=$port KAFKA_CDC_GROUP_ID=booking-system-cdc-consumer-dev-$port npm run dev"
+  pool+=("http://localhost:$port")
 done
-curl -sf localhost:3000/health >/dev/null || die "backend didn't come up on :3000 -- see [backend] logs above"
 
-run lb "1;35" bash -c "cd lb-proxy && BACKEND_POOL=http://localhost:3000 ./target/debug/lb-proxy"
+for port in "${backend_ports[@]}"; do
+  for _ in $(seq 1 60); do
+    curl -sf "localhost:$port/health" >/dev/null && break
+    sleep 1
+  done
+  curl -sf "localhost:$port/health" >/dev/null || die "backend didn't come up on :$port -- see its logs above"
+done
+
+pool_csv="$(IFS=,; echo "${pool[*]}")"
+run lb "1;35" bash -c "cd lb-proxy && BACKEND_POOL=$pool_csv ./target/debug/lb-proxy"
 
 api_url="http://localhost:8080"
 [[ "${DIRECT:-0}" == "1" ]] && api_url="http://localhost:3000"
@@ -96,7 +116,7 @@ done
 say "ready:"
 say "  app        http://localhost:5173   (API via $api_url)"
 say "  lb-proxy   http://localhost:8080/health   /metrics"
-say "  backend    http://localhost:3000/health"
+say "  backend    ${pool[*]}   (each has /health)"
 say "  grafana    http://localhost:3001    prometheus http://localhost:9090"
 say "Ctrl+C to stop."
 
