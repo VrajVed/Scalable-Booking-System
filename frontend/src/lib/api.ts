@@ -18,9 +18,17 @@ export class ApiError extends Error {
 }
 
 let authToken: string | null = null;
+let onUnauthorized: (() => void) | null = null;
 
 export function setAuthToken(token: string | null) {
   authToken = token;
+}
+
+// Called when a request that carried a token comes back 401 -- the JWT
+// expired (15 min by default) or was rejected. AuthProvider registers a
+// handler that logs out and sends the user to /login.
+export function setUnauthorizedHandler(handler: (() => void) | null) {
+  onUnauthorized = handler;
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -39,6 +47,11 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const body = await res.json().catch(() => null);
 
   if (!res.ok) {
+    // Only when a token was actually sent: a 401 from /auth/login itself
+    // (wrong password) is a normal form error, not an expired session.
+    if (res.status === 401 && authToken) {
+      onUnauthorized?.();
+    }
     throw new ApiError(
       body?.message ?? "Something went wrong",
       body?.code ?? "UNKNOWN_ERROR",

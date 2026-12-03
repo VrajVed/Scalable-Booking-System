@@ -12,7 +12,8 @@ export function LoginPage() {
   const { login, register } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
-  const from = (location.state as { from?: { pathname: string } } | null)?.from?.pathname ?? "/events";
+  const state = location.state as { from?: { pathname: string; search?: string }; sessionExpired?: boolean } | null;
+  const from = state?.from ? `${state.from.pathname}${state.from.search ?? ""}` : "/events";
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
@@ -83,7 +84,16 @@ export function LoginPage() {
             className="border border-line-strong rounded-lg px-3 py-2.5 text-sm bg-paper"
           />
         </div>
-        {error && <p className="text-sm text-danger">{error}</p>}
+        {state?.sessionExpired && !error && (
+          <p role="status" className="text-sm text-text-dim">
+            Your session expired. Log in again to pick up where you left off.
+          </p>
+        )}
+        {error && (
+          <p role="alert" className="text-sm text-danger">
+            {error}
+          </p>
+        )}
         <button
           type="submit"
           disabled={submitting}

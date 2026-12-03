@@ -1,6 +1,7 @@
-import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react";
+import { useNavigate } from "react-router-dom";
 import * as api from "./api";
-import { setAuthToken } from "./api";
+import { setAuthToken, setUnauthorizedHandler } from "./api";
 import type { User } from "./types";
 
 interface AuthState {
@@ -57,12 +58,25 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     persist(result.user, result.token);
   }
 
-  function logout() {
+  const logout = useCallback(() => {
     setUser(null);
     setToken(null);
     setAuthToken(null);
     localStorage.removeItem(STORAGE_KEY);
-  }
+  }, []);
+
+  // An expired token surfaces as a 401 on whatever request happens next.
+  // Log out and send the user to /login, remembering the full URL (query
+  // string included, e.g. /checkout?ids=1,2) so they land back where they were.
+  const navigate = useNavigate();
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      logout();
+      const { pathname, search } = window.location;
+      navigate("/login", { replace: true, state: { from: { pathname, search }, sessionExpired: true } });
+    });
+    return () => setUnauthorizedHandler(null);
+  }, [logout, navigate]);
 
   return (
     <AuthContext.Provider value={{ user, token, ready, login, register, logout }}>
