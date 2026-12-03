@@ -18,6 +18,8 @@ This project merges three existing repos into one unified system:
 
 ## Commands
 
+- Whole dev stack in one command: `./dev.sh` (infra + backend :3000 + lb-proxy :8080 +
+  frontend :5173 pointed at the LB; Ctrl+C stops the apps, infra stays up)
 - Bring up infra: `cd infra && docker compose up -d` (Postgres + Kafka KRaft +
   Kafka Connect/Debezium + Redis + Prometheus + Grafana; connector auto-registers via
   `connect-init`, Grafana auto-provisions its Prometheus datasource)

@@ -66,23 +66,15 @@ approach of polling the database on a timer.
 ## Running it locally
 
 ```bash
-cd infra
-cp .env.example .env
-docker compose up -d
-# wait for connect-init to log "Connector registered"
-
-cd ../backend
-cp .env.example .env
-npm install
-npm run dev
+./dev.sh
 ```
 
-```bash
-cd frontend
-cp .env.example .env
-npm install
-npm run dev              # http://localhost:5173
-```
+That brings up the infra with Docker Compose, then starts the backend
+(`:3000`), the Rust load balancer (`:8080`) and the frontend (`:5173`) in one
+terminal with labelled logs. The frontend talks to the load balancer, so every
+request and the live WebSocket go through P2C routing (`DIRECT=1 ./dev.sh`
+points it straight at the backend instead). Ctrl+C stops the apps; infra keeps
+running until `cd infra && docker compose down`.
 
 Open two browser tabs on the same event's seat picker, reserve a seat in
 one, and watch it grey out in the other — instantly, with no refresh.
