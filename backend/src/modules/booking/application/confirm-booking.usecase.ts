@@ -1,4 +1,4 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, gt } from "drizzle-orm";
 import { db } from "../../../infrastructure/database/db.js";
 import { bookings } from "../../../infrastructure/database/schema/index.js";
 import { publishBookingEvent } from "../../../infrastructure/kafka/producer.js";
@@ -36,11 +36,16 @@ export async function confirmBooking({ bookingId, userId }: ConfirmBookingInput)
   // read above and this UPDATE, zero rows match and that's reported as
   // BookingNotConfirmableError with the state actually observed, not a
   // stale guess from the read.
+  //
+  // holdExpiresAt > now() is checked here too, not left to the hold-expiry
+  // job alone: that job can fire late (worker down, queue backed up), and a
+  // hold that has lapsed must not be confirmable in the gap before it runs.
+  const now = new Date();
   const confirmed = await db.transaction(async (tx) => {
     const [updatedBooking] = await tx
       .update(bookings)
       .set({ status: "confirmed", updatedAt: new Date() })
-      .where(and(eq(bookings.id, bookingId), eq(bookings.status, "pending")))
+      .where(and(eq(bookings.id, bookingId), eq(bookings.status, "pending"), gt(bookings.holdExpiresAt, now)))
       .returning();
 
     if (!updatedBooking) {
@@ -67,8 +72,11 @@ export async function confirmBooking({ bookingId, userId }: ConfirmBookingInput)
     // Re-read to report the real current status in the error rather than a
     // generic message -- the transaction above only tells us it wasn't
     // 'pending' anymore, not what it became.
+    // A still-'pending' booking here means the hold lapsed before the
+    // expiry job got to it -- report it as the 'expired' it effectively is.
     const [current] = await db.select().from(bookings).where(eq(bookings.id, bookingId));
-    throw new BookingNotConfirmableError(bookingId, current?.status ?? "unknown");
+    const status = current?.status === "pending" ? "expired" : current?.status;
+    throw new BookingNotConfirmableError(bookingId, status ?? "unknown");
   }
 
   // Same resilience posture as reserveSeat's own Kafka publish: the DB

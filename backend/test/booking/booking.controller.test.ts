@@ -4,10 +4,12 @@ import Fastify, { type FastifyInstance } from "fastify";
 import { bookingRoutes } from "../../src/modules/booking/interface/booking.routes.js";
 import { errorHandler } from "../../src/shared/middleware/errorHandler.js";
 import { signAuthToken } from "../../src/shared/auth/jwt.js";
-import { connectProducer } from "../../src/infrastructure/kafka/producer.js";
+import { connectProducer, disconnectProducer } from "../../src/infrastructure/kafka/producer.js";
 import { closeHoldExpiryQueue } from "../../src/infrastructure/queue/hold-expiry.queue.js";
 import { redisConnection } from "../../src/config/redis.js";
-import { closeDb } from "../../src/infrastructure/database/db.js";
+import { closeDb, db } from "../../src/infrastructure/database/db.js";
+import { bookings } from "../../src/infrastructure/database/schema/index.js";
+import { eq } from "drizzle-orm";
 import {
   createTestVenue,
   createTestEvent,
@@ -16,6 +18,7 @@ import {
   deleteTestUser,
   getBookingsForSeat,
   getSeat,
+  getBookingById,
   cleanupTestData,
 } from "../helpers/db.js";
 
@@ -53,6 +56,7 @@ after(async () => {
   // tsx --test then hangs after the tests finish instead of exiting.
   await redisConnection.quit();
   await closeHoldExpiryQueue();
+  await disconnectProducer();
   await closeDb();
 });
 
@@ -333,6 +337,30 @@ describe("POST /bookings/:bookingId/confirm", () => {
     });
     assert.equal(second.statusCode, 409);
     assert.equal(second.json().code, "BOOKING_NOT_CONFIRMABLE");
+  });
+
+  it("409s confirming a booking whose hold has lapsed but hasn't been expired yet, and leaves the seat held", async () => {
+    // Simulates the hold-expiry job running late: the booking is still
+    // 'pending' but its holdExpiresAt is already in the past.
+    const { bookingId, seatId } = await reserveFreshSeat();
+    await db
+      .update(bookings)
+      .set({ holdExpiresAt: new Date(Date.now() - 1000) })
+      .where(eq(bookings.id, bookingId));
+
+    const res = await app.inject({
+      method: "POST",
+      url: `/bookings/${bookingId}/confirm`,
+      headers: { authorization: authHeader },
+    });
+    assert.equal(res.statusCode, 409);
+    assert.equal(res.json().code, "BOOKING_NOT_CONFIRMABLE");
+    assert.match(res.json().message, /'expired'/);
+
+    const booking = await getBookingById(bookingId);
+    assert.equal(booking?.status, "pending", "the late expiry job still owns the pending -> expired transition");
+    const seat = await getSeat(seatId);
+    assert.equal(seat?.status, "held", "a lapsed hold must never be turned into a booked seat");
   });
 });
 
